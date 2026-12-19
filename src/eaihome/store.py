@@ -160,8 +160,8 @@ def add_file(
     return record
 
 
-def verify(home: Path) -> dict:
-    found = records(home)
+def verify(home: Path, *, snapshot: list[dict] | None = None) -> dict:
+    found = records(home) if snapshot is None else snapshot
     checked: set[str] = set()
     errors: list[str] = []
     for r in found:

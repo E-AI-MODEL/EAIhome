@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import sqlite3
+import tempfile
 from pathlib import Path
 
 from .store import extract, object_path, records, verify
@@ -42,16 +42,17 @@ def db_path(home: Path) -> Path:
 
 
 def rebuild(home: Path) -> dict:
-    inspection = verify(home)
+    snapshot = records(home)
+    inspection = verify(home, snapshot=snapshot)
     if inspection["broken_blobs"]:
         raise ValueError("Source integrity check failed: " + ", ".join(inspection["broken_blobs"]))
     if not home.is_dir():
         raise ValueError("Run init or import a document first")
-    temp_db = home / "index.building.sqlite3"
-    if temp_db.exists():
-        temp_db.unlink()
-    conn = sqlite3.connect(temp_db)
+    with tempfile.NamedTemporaryFile(dir=home, prefix="index.building.", suffix=".sqlite3", delete=False) as tmp:
+        temp_db = Path(tmp.name)
+    conn = None
     try:
+        conn = sqlite3.connect(temp_db)
         conn.executescript("""
             PRAGMA foreign_keys = ON;
             CREATE TABLE docs (
@@ -80,7 +81,7 @@ def rebuild(home: Path) -> dict:
             CREATE VIRTUAL TABLE passages_fts USING fts5(content, content='passages', content_rowid='id');
         """)
         passages_total = 0
-        for r in records(home):
+        for r in snapshot:
             if r["ingest_status"] != "processed":
                 continue
             raw = object_path(home, r["sha256"]).read_bytes()
@@ -102,21 +103,20 @@ def rebuild(home: Path) -> dict:
                 conn.execute("INSERT INTO passages_fts (rowid,content) VALUES (?,?)", (cur.lastrowid, piece))
                 passages_total += 1
         conn.commit()
-    except Exception:
         conn.close()
-        if temp_db.exists():
-            temp_db.unlink()
-        raise
-    conn.close()
-    os.chmod(temp_db, 0o600)
-    os.replace(temp_db, db_path(home))
+        conn = None
+        os.replace(temp_db, db_path(home))
+    finally:
+        if conn is not None:
+            conn.close()
+        temp_db.unlink(missing_ok=True)
     return {**inspection, "indexed_passages": passages_total}
 
 
 def _connection(home: Path) -> sqlite3.Connection:
     if not db_path(home).is_file():
         raise ValueError("No index found: run index first")
-    conn = sqlite3.connect(f"file:{db_path(home).as_posix()}?mode=ro", uri=True)
+    conn = sqlite3.connect(db_path(home).absolute().as_uri() + "?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -196,3 +196,76 @@ def versions(home: Path, family: str, *, groups: tuple[str, ...] = ("owner",)) -
     finally:
         conn.close()
     return [dict(r) for r in rows]
+
+
+def compare_revisions(
+    home: Path, family: str, query: str, *, groups: tuple[str, ...] = ("owner",)
+) -> dict:
+    """List visible registered revisions and at most one literal passage each."""
+    family = family.strip()
+    if not family:
+        raise ValueError("Source family required")
+    allowed = _groups(groups)
+    terms = TOKEN.findall(query.casefold())[:24]
+    if not terms:
+        raise ValueError("Search terms required")
+    fts_query = " OR ".join(f'"{term}"' for term in dict.fromkeys(terms))
+    slots = ",".join("?" for _ in allowed)
+    scope = f"""d.family_id = ? AND EXISTS (
+        SELECT 1 FROM doc_acl a WHERE a.record_id = d.record_id
+        AND a.group_name IN ({slots})
+    )"""
+    fields = ("record_id", "version", "title", "sha256", "source_system",
+              "origin_id", "source_updated_at", "occurred_at", "ingested_at")
+    revisions = {}
+    for record in sorted(records(home), key=lambda r: (r["ingested_at"], r["record_id"])):
+        if record["family_id"] != family or not set(allowed).intersection(record["allowed_groups"]):
+            continue
+        revisions[record["record_id"]] = {
+            **{field: record[field] for field in fields},
+            "status": "not_indexed" if record["ingest_status"] == "processed" else "extraction_unavailable",
+            "match": None,
+        }
+    if revisions and db_path(home).is_file():
+        conn = _connection(home)
+        try:
+            # SQLite metadata and excerpts must come from the same index snapshot.
+            conn.execute("BEGIN")
+            indexed = set()
+            for row in conn.execute(
+                f"SELECT d.record_id,d.sha256 FROM docs d WHERE {scope}", [family, *allowed]
+            ):
+                rev = revisions.get(row["record_id"])
+                if rev and rev["status"] == "not_indexed" and rev["sha256"] == row["sha256"]:
+                    rev["status"] = "no_match"
+                    indexed.add(row["record_id"])
+            if indexed:
+                for r in conn.execute(
+                    f"""SELECT d.record_id,p.section,p.content
+                        FROM passages_fts JOIN passages p ON p.id=passages_fts.rowid
+                        JOIN docs d ON d.record_id=p.record_id
+                        WHERE passages_fts MATCH ? AND {scope}
+                        ORDER BY bm25(passages_fts),p.id""",
+                    [fts_query, family, *allowed],
+                ):
+                    if r["record_id"] not in indexed:
+                        continue
+                    rev = revisions[r["record_id"]]
+                    rev["match"] = {"section": r["section"], "excerpt": r["content"]}
+                    rev["status"] = "matched"
+                    indexed.remove(r["record_id"])
+                    if not indexed:
+                        break
+        finally:
+            conn.close()
+    return {
+        "schema_version": 1,
+        "family_id": family,
+        "query": query,
+        "revisions": list(revisions.values()),
+        "applicable_record_id": None,
+        "note": (
+            "Search matches passage body text only. No match is not proof of absence. "
+            "Passages do not verify a claim or establish which revision applies."
+        ),
+    }
