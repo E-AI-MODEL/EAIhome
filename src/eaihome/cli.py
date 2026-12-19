@@ -36,7 +36,7 @@ def parser() -> argparse.ArgumentParser:
     history = sub.add_parser("versions", help="List all authorised versions of a family")
     history.add_argument("family")
     history.add_argument("--group", action="append", default=None)
-    comparison = sub.add_parser("compare", help="Find a passage per indexed revision of one source family")
+    comparison = sub.add_parser("compare", help="List visible revisions and any matching passage")
     comparison.add_argument("family")
     comparison.add_argument("query")
     comparison.add_argument("--group", action="append", default=None)

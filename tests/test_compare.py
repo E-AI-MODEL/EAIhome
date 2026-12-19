@@ -2,12 +2,15 @@
 
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from eaihome.search import compare_revisions, db_path, rebuild
+from eaihome.search import _connection, compare_revisions, db_path, rebuild
+from eaihome.store import verify
 from eaihome.store import add_file
 
 
@@ -73,6 +76,68 @@ class CompareTest(unittest.TestCase):
         rows = compare_revisions(self.home, "toetsafspraak", "beoordelaars")["revisions"]
         self.assertEqual(3, len({r["record_id"] for r in rows}))
         self.assertEqual(2, len({r["sha256"] for r in rows}))
+
+    def test_unavailable_pending_and_no_hit_are_distinct(self):
+        self.add("text.md", "Twee beoordelaars vereist.", "1")
+        self.add("missing.md", "Surveillance apart beschreven.", "2")
+        self.add("document.pdf", "%PDF-1.4", "3")
+        self.add("not-visible.pdf", "%PDF-1.4", "hidden", groups=("restricted",))
+
+        def statuses():
+            rows = compare_revisions(self.home, "toetsafspraak", "beoordelaars")["revisions"]
+            for row in rows:
+                self.assertEqual(row["status"] == "matched", row["match"] is not None)
+            return {r["version"]: r["status"] for r in rows}
+
+        self.assertEqual({"1": "not_indexed", "2": "not_indexed", "3": "extraction_unavailable"}, statuses())
+        rebuild(self.home)
+        self.add("late.md", "Drie beoordelaars vereist.", "4")
+        self.add("hidden-late.md", "Vijf beoordelaars vereist.", "secret", groups=("restricted",))
+        self.assertEqual(
+            {"1": "matched", "2": "no_match", "3": "extraction_unavailable", "4": "not_indexed"}, statuses()
+        )
+        rebuild(self.home)
+        self.assertEqual(
+            {"1": "matched", "2": "no_match", "3": "extraction_unavailable", "4": "matched"}, statuses()
+        )
+
+    def test_special_paths_are_opened_read_only(self):
+        for suffix in ("#archief", "?archief", " met é en %"):
+            with self.subTest(suffix=suffix):
+                self.home = self.root / ("corpus" + suffix)
+                self.add("path.md", "Twee beoordelaars vereist.", "1")
+                rebuild(self.home)
+                rows = compare_revisions(self.home, "toetsafspraak", "beoordelaars")["revisions"]
+                self.assertEqual("matched", rows[0]["status"])
+                self.assertFalse((self.root / "corpus").exists())
+                conn = _connection(self.home)
+                try:
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
+                        conn.execute("CREATE TABLE must_not_write (id INTEGER)")
+                finally:
+                    conn.close()
+
+    def test_import_between_verify_and_index_waits_for_next_rebuild(self):
+        self.add("first.md", "Twee beoordelaars vereist.", "1")
+
+        def verify_then_import(home, *, snapshot):
+            checked = verify(home, snapshot=snapshot)
+            self.add("second.md", "Drie beoordelaars vereist.", "2")
+            return checked
+
+        with patch("eaihome.search.verify", side_effect=verify_then_import):
+            self.assertEqual(1, rebuild(self.home)["records"])
+        rows = compare_revisions(self.home, "toetsafspraak", "beoordelaars")["revisions"]
+        self.assertEqual({"1": "matched", "2": "not_indexed"}, {r["version"]: r["status"] for r in rows})
+        self.assertEqual(2, rebuild(self.home)["records"])
+        rows = compare_revisions(self.home, "toetsafspraak", "beoordelaars")["revisions"]
+        self.assertEqual({"1": "matched", "2": "matched"}, {r["version"]: r["status"] for r in rows})
+
+    def test_heading_only_term_does_not_count_as_body_match(self):
+        self.add("heading.md", "# Beoordelaars\n\nEr zijn er twee nodig.", "1")
+        rebuild(self.home)
+        rows = compare_revisions(self.home, "toetsafspraak", "beoordelaars")["revisions"]
+        self.assertEqual(("no_match", None), (rows[0]["status"], rows[0]["match"]))
 
     def test_empty_inputs_are_refused(self):
         self.add("a.md", "Een aanwijzing.", "1")

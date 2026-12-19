@@ -9,7 +9,7 @@ Deze repository bevat v0.1: een lokaal bronregister, versiebeheer en een doorzoe
 - Originele bytes opslaan met SHA-256, bron-ID, herkomst, revisie en tijdvelden.
 - Hetzelfde document meerdere keren registreren zonder duplicaten als onafhankelijke bronnen te tellen.
 - CSV, Markdown, TXT, JSON en tekst uit EML lokaal verwerken.
-- Alle documentversies doorzoeken met SQLite FTS5.
+- Geïndexeerde tekst van documentversies doorzoeken met SQLite FTS5.
 - Brongroepen filteren, integriteit controleren en de index opnieuw opbouwen.
 
 ## Proberen
@@ -30,16 +30,25 @@ eaihome verify
 
 Tests: `PYTHONPATH=src python -m unittest discover -s tests -v`.
 
-## Terugvinden wat tussen revisies veranderde
+## Tekstfragmenten per revisie
 
 ```sh
 eaihome compare voorbeeldkader "besluiten beoordelaars"
 ```
 
-Dit leescommando geeft voor één bronfamilie per zichtbaar, geïndexeerd
-bronrecord hoogstens één letterlijk fragment, met sectie, revisie, bron-ID,
-herkomst en beschikbare datums. Een record zonder zoektreffer blijft zichtbaar
-met `match: null`. Twee opnamen met dezelfde hash zijn geen onafhankelijk
+Dit leescommando toont de zichtbare registraties van één bronfamilie. Per
+registratie geeft het hoogstens één letterlijk fragment uit de geïndexeerde
+tekst. Het zoekt in de tekst, niet in sectiekoppen, en berekent geen verschil
+tussen documenten.
+
+- `matched`: een fragment gevonden.
+- `no_match`: geïndexeerd, maar geen zoektreffer.
+- `not_indexed`: geregistreerde tekst staat nog niet in de gebruikte index.
+  Draai `eaihome index` en vergelijk opnieuw.
+- `extraction_unavailable`: wel geregistreerd, maar niet uitleesbaar met de
+  huidige tekstextractie, bijvoorbeeld een PDF.
+
+Zonder fragment is `match` gelijk aan `null`. Twee opnamen met dezelfde hash zijn geen onafhankelijk
 bewijs. `applicable_record_id: null` betekent dat EAIhome niet heeft bepaald
 welke versie geldt. De volgorde is op importdatum, niet op geldigheid.
 
