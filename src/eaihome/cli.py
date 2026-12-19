@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 
 from . import __version__
-from .search import rebuild, search, versions
+from .search import compare_revisions, rebuild, search, versions
 from .store import add_file, init, verify
 
 
@@ -36,6 +36,10 @@ def parser() -> argparse.ArgumentParser:
     history = sub.add_parser("versions", help="List all authorised versions of a family")
     history.add_argument("family")
     history.add_argument("--group", action="append", default=None)
+    comparison = sub.add_parser("compare", help="Find a passage per indexed revision of one source family")
+    comparison.add_argument("family")
+    comparison.add_argument("query")
+    comparison.add_argument("--group", action="append", default=None)
     return p
 
 
@@ -60,6 +64,8 @@ def main(argv: list[str] | None = None) -> int:
             result = verify(home)
         elif args.command == "search":
             result = search(home, args.query, groups=group, limit=args.limit)
+        elif args.command == "compare":
+            result = compare_revisions(home, args.family, args.query, groups=group)
         else:
             result = versions(home, args.family, groups=group)
         print(json.dumps(result, ensure_ascii=False, indent=2))

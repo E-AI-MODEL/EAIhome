@@ -196,3 +196,70 @@ def versions(home: Path, family: str, *, groups: tuple[str, ...] = ("owner",)) -
     finally:
         conn.close()
     return [dict(r) for r in rows]
+
+
+def compare_revisions(
+    home: Path, family: str, query: str, *, groups: tuple[str, ...] = ("owner",)
+) -> dict:
+    """Return one literal passage per matching, accessible revision record.
+
+    Include accessible indexed records with no match so a caller cannot mistake
+    a search miss for a missing revision. Never infer which revision applies.
+    """
+    family = family.strip()
+    if not family:
+        raise ValueError("Source family required")
+    allowed = _groups(groups)
+    terms = TOKEN.findall(query.casefold())[:24]
+    if not terms:
+        raise ValueError("Search terms required")
+    fts_query = " OR ".join(f'"{term}"' for term in dict.fromkeys(terms))
+    slots = ",".join("?" for _ in allowed)
+    scope = f"""d.family_id = ? AND EXISTS (
+        SELECT 1 FROM doc_acl a WHERE a.record_id = d.record_id
+        AND a.group_name IN ({slots})
+    )"""
+    conn = _connection(home)
+    try:
+        # Metadata and excerpts must come from the same index snapshot.
+        conn.execute("BEGIN")
+        revisions = {
+            r["record_id"]: {**dict(r), "match": None}
+            for r in conn.execute(
+                f"""SELECT d.record_id,d.version,d.title,d.sha256,d.source_system,
+                           d.origin_id,d.source_updated_at,d.occurred_at,d.ingested_at
+                    FROM docs d WHERE {scope}
+                    ORDER BY d.ingested_at,d.record_id""",
+                [family, *allowed],
+            )
+        }
+        remaining = len(revisions)
+        if remaining:
+            for r in conn.execute(
+                f"""SELECT d.record_id,p.section,p.content
+                    FROM passages_fts JOIN passages p ON p.id=passages_fts.rowid
+                    JOIN docs d ON d.record_id=p.record_id
+                    WHERE passages_fts MATCH ? AND {scope}
+                    ORDER BY bm25(passages_fts),p.id""",
+                [fts_query, family, *allowed],
+            ):
+                rev = revisions[r["record_id"]]
+                if rev["match"] is not None:
+                    continue
+                rev["match"] = {"section": r["section"], "excerpt": r["content"]}
+                remaining -= 1
+                if not remaining:
+                    break
+    finally:
+        conn.close()
+    return {
+        "schema_version": 1,
+        "family_id": family,
+        "query": query,
+        "revisions": list(revisions.values()),
+        "applicable_record_id": None,
+        "note": (
+            "Indexed records only. A missing match is not proof of absence. "
+            "Passages do not verify a claim or establish which revision applies."
+        ),
+    }
